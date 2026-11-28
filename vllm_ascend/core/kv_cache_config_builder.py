@@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block as _upstream_pool_bytes_per_block
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups as _upstream_get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -80,6 +81,11 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cac
 from vllm_ascend.utils import vllm_version_is
 
 
+def _use_upstream_dsv41_layout(config: VllmConfig) -> bool:
+    """Use upstream planning when layout resolution selects block-outer pages."""
+    return getattr(config.cache_config, "kv_cache_layout", None) == "BLHNC"
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -112,6 +118,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return qwen4_exp_groups
 
         if is_deepseek_v41_cache(kv_cache_spec):
+            if _use_upstream_dsv41_layout(vllm_config):
+                # P and D can discover the same layers in different orders.
+                return _upstream_get_kv_cache_groups(vllm_config, dict(sorted(kv_cache_spec.items())))
             return make_cache_groups(group_cache_specs(kv_cache_spec))
 
         grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
@@ -199,6 +208,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_step5_groups(kv_cache_groups):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if is_deepseek_v41_cache(kv_cache_groups):
+            if _use_upstream_dsv41_layout(vllm_config):
+                return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups)
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
@@ -557,7 +568,13 @@ def get_ascend_kv_cache_config_from_groups(
     elif qwen_config is not None:
         kv_cache_config = qwen_config
     elif is_deepseek_v41_cache(kv_cache_groups):
-        kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
+        if _use_upstream_dsv41_layout(vllm_config):
+            # This image's planner takes available_memory, not num_blocks.
+            kv_cache_config = _upstream_get_kv_cache_config_from_groups(
+                vllm_config, kv_cache_groups, available_memory
+            )
+        else:
+            kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif not _is_deepseek_v4_groups(kv_cache_groups):
